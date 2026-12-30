@@ -66,7 +66,7 @@ public static class ArchiveLibrary
             if ((current.Attributes & FileAttributes.ReparsePoint) != 0) return null;
         return full;
     }
-    private static async Task<string> CopyMedia(string source, string folder)
+    internal static async Task<string> CopyMedia(string source, string folder)
     {
         await using var stream = File.OpenRead(source);
         var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();

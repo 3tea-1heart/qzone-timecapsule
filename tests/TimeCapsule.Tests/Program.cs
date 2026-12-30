@@ -137,6 +137,24 @@ var unorderedA = new JsonObject { ["tid"]="a", ["content"]="正文", ["pictotal"
 Check(Collector.ListSignature(unorderedA)==Collector.ListSignature(unorderedB),"Change fingerprint ignores object property ordering");
 var duplicatesState = new ArchiveState { Target="10001", Posts=[new JsonObject { ["tid"]="dupe",["content"]="正文",["archive_comments"]=new JsonArray(new JsonObject { ["id"]="c1",["content"]="评论" }) },new JsonObject { ["tid"]="dupe",["content"]="正文加长",["archive_comments"]=new JsonArray(new JsonObject { ["id"]="c1",["content"]="评论" },new JsonObject { ["id"]="c2",["content"]="补充" }) }]};
 ArchiveLibrary.Deduplicate(duplicatesState);Check(duplicatesState.Posts.Count==1 && duplicatesState.Posts[0].S("content")=="正文加长" && duplicatesState.Posts[0].A("archive_comments").Count==2,"Resuming duplicate legacy records preserves longer text and unions distinct comments");
+var unified = Path.Combine(root,"unified");
+var oldSubset = Path.Combine(unified,"范围-abc");
+var otherFolder = Path.Combine(unified,"验证-foreign");
+await J.Save(Path.Combine(oldSubset,"archive.json"),new ArchiveState {Target="10001",Posts=[new JsonObject { ["tid"]="historic", ["content"]="old" }]});
+await J.Save(Path.Combine(otherFolder,"archive.json"),new ArchiveState {Target="10002",Posts=[new JsonObject { ["tid"]="other" }]});
+var combined = new Collector(new Fake("normal"),new("10001","10001",unified,false,Videos:false,MaxPosts:1),new SyncProgress());
+await combined.Run(CancellationToken.None);
+Check(combined.State.Posts.Count==2 && combined.State.Posts.Single(p=>p.S("tid")=="historic").I("archive_detail_done")==0,"Partial updates preserve old posts without fetching out-of-range details or mixing accounts");
+Check(await AccountStorage.MergeLegacy(combined.State,unified,CancellationToken.None)==0,"Legacy migration runs once per source version");
+if(OperatingSystem.IsWindows()) {
+    foreach(var f in new[]{unified,oldSubset,otherFolder}) {
+        Directory.CreateDirectory(Path.Combine(f,"media"));
+        File.WriteAllText(Path.Combine(f,"media","sample.jpg"),"same");
+    }
+    File.WriteAllText(Path.Combine(unified,"media","different.jpg"),"diff");
+    Check(AccountStorage.Compact(unified).Contains("合并 1 个") && AccountStorage.Compact(unified).Contains("合并 0 个"),"Only identical same-account media linked once");
+    Check(File.ReadAllText(Path.Combine(oldSubset,"media","sample.jpg"))=="same" && File.ReadAllText(Path.Combine(unified,"media","different.jpg"))=="diff","All paths and unequal files survive compaction");
+}
 await File.WriteAllTextAsync(Path.Combine(root, "result.txt"), $"{assertions} assertions passed. Synthetic fixtures only; this is not a live QQ collection.\n");
 Console.WriteLine($"SUCCESS: {assertions} assertions");
 

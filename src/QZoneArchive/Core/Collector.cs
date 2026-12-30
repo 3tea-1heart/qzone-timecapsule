@@ -14,9 +14,17 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
         foreach (var (key, value) in pairs) p[key] = value.ToString()!;
         return p;
     }
-    private void Report(string stage, string msg) => progress.Report(new(stage, State.Posts.Count, State.Expected, State.Posts.Sum(p => AllComments(p.At("archive_comments")).Count()), State.MediaFiles.Count, State.Issues.Count, msg));
+    private void Report(string stage, string msg, int current = 0, int total = 0) => progress.Report(new(stage, State.Posts.Count, State.Expected, State.Posts.Sum(p => AllComments(p.At("archive_comments")).Count()), State.MediaFiles.Count, State.Issues.Count, msg, current, total));
     private void Warn(string scope, string id, string msg) { if (!State.Issues.Any(i => i.Scope == scope && i.Id == id && i.Message == msg)) State.Issues.Add(new(scope, id, msg)); Report(scope, msg); }
     private async Task Tick(CancellationToken ct) { while (Paused) await Task.Delay(250, ct); ct.ThrowIfCancellationRequested(); }
+    private HashSet<string>? selectedIds;
+    private long checkpoint;
+    private async Task Checkpoint()
+    {
+        if (Environment.TickCount64 < checkpoint) return;
+        await Save();
+        checkpoint = Environment.TickCount64 + 12000;
+    }
     private async Task Save() { State.Updated = DateTimeOffset.Now.ToString("O"); await J.Save(StatePath, State); }
     public static IEnumerable<JsonNode> AllComments(JsonNode? list)
     {
@@ -81,20 +89,36 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
             File.Copy(StatePath, StatePath + ".bak", true);
             ArchiveLibrary.Deduplicate(State);
         }
-        State.Target = options.Target; State.Issues = []; State.ListFinished = false; State.Status = "采集中";
+        State.Target = options.Target;
+        var priorIssues = State.Issues.ToList();
+        State.Issues = []; State.ListFinished = false; State.Status = "采集中";
         try
         {
+            if (!options.TopUp) {
+                var merged = await AccountStorage.MergeLegacy(State, options.Folder, ct);
+                if (merged > 0) Report("合并旧档", $"已合并 {merged} 份同账号范围或验证档案，原目录保留。");
+            }
             if (options.TopUp) { if (State.Posts.Count == 0) throw new InvalidDataException("当前目录没有已有档案，不能使用只补采模式。"); State.Scope = "只补已有档案（不检查新增说说）"; State.ListFinished = true; }
             else if (options.PostIds is { Length: > 0 })
             {
                 State.Scope = "指定说说验证（不是全量备份）";
                 foreach (var id in options.PostIds.Distinct())
-                    if (!State.Posts.Any(p => p.S("tid") == id)) State.Posts.Add(new JsonObject { ["tid"] = id, ["uin"] = options.Target });
+                {
+                    var existing = State.Posts.Find(p => p.S("tid") == id);
+                    if (existing == null) State.Posts.Add(new JsonObject { ["tid"] = id, ["uin"] = options.Target });
+                    else existing["archive_detail_done"] = 0;
+                }
                 State.Expected = options.PostIds.Distinct().Count(); State.ListFinished = true;
             }
             else { State.Scope = options.From != null || options.Through != null || options.MaxPosts > 0 ? "指定范围备份（不是全量空间）" : "全部可见说说"; await CollectList(ct); }
+            if (options.MaxPosts > 0 || options.From != null || options.Through != null || options.PostIds != null)
+            {
+                var activeIds = ActivePosts().Select(p => p.S("tid")).ToHashSet();
+                State.Issues.AddRange(priorIssues.Where(i => !activeIds.Contains(i.Id) && !State.Issues.Contains(i)));
+            }
             int reused = 0, refreshed = 0;
-            foreach (var post in ActivePosts().ToList())
+            var activePosts = ActivePosts().ToList();
+            foreach (var post in activePosts)
             {
                 await Tick(ct);
                 var id = post.S("tid"); var before = State.Issues.Count;
@@ -103,7 +127,7 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
                 if (!done)
                 {
                     refreshed++;
-                    Report("补全说说", $"读取全文、图片与完整评论 · {id}");
+                    Report("核对详情", $"读取全文、图片与完整评论 · {id}", reused + refreshed, activePosts.Count);
                     await Attempt("全文", id, () => FullContent(post, ct));
                     await Attempt("图片列表", id, () => Pictures(post, ct));
                     if (options.Comments) await Attempt("评论", id, () => Comments(post, ct));
@@ -114,7 +138,7 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
                 else reused++;
                 if (options.Likes && (options.Refresh || post.I("archive_likes_done") != 1))
                 { dirty = true; await Attempt("点赞", id, () => Likes(post, ct)); }
-                if (dirty) await Save();
+                if (dirty) await Checkpoint();
             }
             Report("增量核对完成", $"复用未变化记录 {reused} 条；补采或重新核对 {refreshed} 条。");
             if (options.Boards) await Attempt("留言板", "list", () => Extras(false, ct));
@@ -126,6 +150,8 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
         catch (Exception ex) { State.Status = "任务中断，已保存进度"; Warn("任务", "run", ex.Message); }
         finally
         {
+            if (!State.ListFinished || ct.IsCancellationRequested)
+                State.Issues.AddRange(priorIssues.Except(State.Issues).ToList());
             await Save();
             await ArchiveWriter.Write(State, options.Folder);
             Report(State.Status, "已生成离线时间线、JSON 与核对报告。再次开始可重新核对列表并补采未完成条目。");
@@ -140,7 +166,7 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
     private async Task CollectList(CancellationToken ct)
     {
         var map = State.Posts.ToDictionary(p => p.S("tid"));
-        var selected = new HashSet<string>(); var seen = new HashSet<string>(); var failed = new List<int>();
+        var selected = selectedIds = new HashSet<string>(); var seen = new HashSet<string>(); var failed = new List<int>();
         int offset = 0, repeat = 0; bool end = false;
         State.Expected = -1;
         async Task<int> Page(int pos)
@@ -172,8 +198,8 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
                 else { map[id] = (JsonObject)p.DeepClone(); map[id]["archive_list_signature"] = ListSignature(p); State.Posts.Add(map[id]); }
             }
             if (rows.Count > 0 && fresh == 0) repeat++; else repeat = 0;
-            Report("枚举说说", $"列表偏移 {pos} · 本轮发现 {seen.Count} 条 · 接口总数 {State.Expected}");
-            await Save(); return rows.Count;
+            Report("枚举说说", $"列表偏移 {pos} · 本轮发现 {seen.Count} 条 · 接口总数 {State.Expected}", seen.Count, State.Expected);
+            await Checkpoint(); return rows.Count;
         }
         for (int page = 0; page < 10000; page++)
         {
@@ -339,7 +365,7 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
         else if (node is JsonArray arr) foreach (var n in arr) foreach (var u in MediaUrls(n)) yield return u;
     }
     public static bool IsUrl(string s) => s.StartsWith("https://") || s.StartsWith("http://") || s.StartsWith("//");
-    private IEnumerable<JsonObject> ActivePosts() => State.Posts.Where(p => (options.PostIds == null || options.PostIds.Contains(p.S("tid"))) && ArchiveLibrary.Matches(p, new(options.From, options.Through))).OrderByDescending(ArchiveLibrary.PostDate).Take(options.MaxPosts > 0 ? options.MaxPosts : int.MaxValue);
+    private IEnumerable<JsonObject> ActivePosts() => State.Posts.Where(p => (options.MaxPosts == 0 || selectedIds == null || selectedIds.Contains(p.S("tid"))) && (options.PostIds == null || options.PostIds.Contains(p.S("tid"))) && ArchiveLibrary.Matches(p, new(options.From, options.Through))).OrderByDescending(ArchiveLibrary.PostDate).Take(options.MaxPosts > 0 ? options.MaxPosts : int.MaxValue);
     public static IEnumerable<(string Url, bool Video)> DownloadUrls(JsonNode? node, bool videoContext = false)
     {
         if (node is JsonObject obj)
@@ -364,29 +390,39 @@ public sealed class Collector(IQzoneApi api, ExportOptions options, IProgress<Pr
             .Concat(SpaceText.AssetsFor(active, options.Avatars, options.Emoji).Select(u => (Url: u, Asset: true))).DistinctBy(j => j.Url).ToList();
         var pending = jobs.Where(j => !(j.Asset ? State.Assets : State.MediaFiles).TryGetValue(j.Url, out var local) || ArchiveLibrary.SafeMediaPath(options.Folder, local) == null).ToList();
         int done = jobs.Count - pending.Count; Report("下载附件", $"已复用 {done} 个附件，剩余 {pending.Count} 个；并发 {options.DownloadWorkers}。");
-        foreach (var batch in pending.Chunk(Math.Clamp(options.DownloadWorkers, 1, 8)))
+        var workers = Math.Clamp(options.DownloadWorkers, 1, 8);
+        var queue = new Queue<(string Url, bool Asset)>(pending);
+        var running = new List<Task<((string Url, bool Asset) Job, string? Path, bool Cancelled)>>();
+        async Task<((string Url, bool Asset) Job, string? Path, bool Cancelled)> Fetch((string Url, bool Asset) job)
         {
-            await Tick(ct);
-            var results = await Task.WhenAll(batch.Select(async job =>
+            try
             {
-                try
+                for (int attempt = 0; ; attempt++)
                 {
-                    for (int attempt = 0; ; attempt++)
-                    {
-                        try { return (job, Path: await api.Download(job.Url, Path.Combine(options.Folder, "media"), ct), Error: (Exception?)null); }
-                        catch (OperationCanceledException) { throw; }
-                        catch when (attempt < 2) { await Task.Delay(1500 * (attempt + 1), ct); }
-                    }
+                    try { return (job, await api.Download(job.Url, Path.Combine(options.Folder, "media"), ct), false); }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (InvalidDataException) { return (job, null, false); }
+                    catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Forbidden) { return (job, null, false); }
+                    catch when (attempt < 2) { await Task.Delay(1500 * (attempt + 1), ct); }
                 }
-                catch (Exception ex) { return (job, Path: "", Error: (Exception?)ex); }
-            }));
-            foreach (var result in results)
-            {
-                done++;
-                if (result.Error == null) (result.job.Asset ? State.Assets : State.MediaFiles)[result.job.Url] = result.Path;
-                else if (result.Error is not OperationCanceledException) Warn("媒体", J.Hash(result.job.Url)[..16], "附件下载失败，保留来源；可稍后补采。");
             }
-            await Save(); ct.ThrowIfCancellationRequested(); Report("下载附件", $"附件 {done}/{jobs.Count} · 已保存媒体 {State.MediaFiles.Count}，头像和表情 {State.Assets.Count}");
+            catch (Exception) { return (job, null, ct.IsCancellationRequested); }
         }
+        while (running.Count > 0 || queue.Count > 0)
+        {
+            if (!ct.IsCancellationRequested && running.Count == 0) await Tick(ct);
+            while (!ct.IsCancellationRequested && !Paused && running.Count < workers && queue.TryDequeue(out var job))
+                running.Add(Fetch(job));
+            if (running.Count == 0) { ct.ThrowIfCancellationRequested(); continue; }
+            var completed = await Task.WhenAny(running);
+            running.Remove(completed);
+            var result = await completed;
+            done++;
+            if (result.Path != null) (result.Job.Asset ? State.Assets : State.MediaFiles)[result.Job.Url] = result.Path;
+            else if (!result.Cancelled) Warn("媒体", J.Hash(result.Job.Url)[..16], "附件下载失败，保留来源；可稍后补采。");
+            await Checkpoint();
+            if (done % workers == 0 || done == jobs.Count) Report("下载附件", $"附件 {done}/{jobs.Count} · 并发 {workers}", done, jobs.Count);
+        }
+        ct.ThrowIfCancellationRequested();
     }
 }

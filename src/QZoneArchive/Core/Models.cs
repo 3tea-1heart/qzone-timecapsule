@@ -43,10 +43,11 @@ public static class J
     }
 }
 public record ExportOptions(string Owner, string Target, string Folder, bool Media = true, bool Likes = false, bool Boards = false, bool Shares = false, bool Refresh = false, int DelayMs = 1800, string[]? PostIds = null, bool Videos = true, bool Comments = true, bool Avatars = false, bool Emoji = false, DateTime? From = null, DateTime? Through = null, int MaxPosts = 0, bool TopUp = false, int DownloadWorkers = 4);
-public record ProgressInfo(string Stage, int Posts, int Expected, int Comments, int Media, int Issues, string Message);
+public record ProgressInfo(string Stage, int Posts, int Expected, int Comments, int Media, int Issues, string Message, int Current = 0, int Total = 0);
 public record Issue(string Scope, string Id, string Message);
 public sealed class ArchiveState
 {
+    public Dictionary<string,string> MergedSources { get; set; } = [];
     public string Target { get; set; } = "";
     public string Scope { get; set; } = "全部可见说说";
     public int Expected { get; set; } = -1;

@@ -30,6 +30,7 @@ public partial class MainWindow
         fields && OnlySelected.IsChecked == true ? ArchiveList.SelectedItems.Cast<ArchiveRow>().Select(r => ArchiveLibrary.RecordKey(r.Post)).ToHashSet() : null);
     private void RefreshLibrary()
     {
+        if (library != null) LocalSummary.Text = $"{library.State.Posts.Count} 条说说\n{library.State.MediaFiles.Values.Distinct().Count()} 个媒体文件\n待核对 {library.State.Issues.Count} 项";
         if (library == null || ArchiveList == null) return;
         var rows = library.State.Posts.Where(p => ArchiveLibrary.Matches(p, LibrarySelection())).OrderByDescending(ArchiveLibrary.PostDate)
             .Select(p => new ArchiveRow(p, J.Date(p) + "\n" + new string(ArchiveLibrary.Body(p).Replace('\n', ' ').Take(38).ToArray()))).ToList();

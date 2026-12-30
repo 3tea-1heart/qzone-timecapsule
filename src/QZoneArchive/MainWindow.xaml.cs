@@ -32,6 +32,7 @@ public partial class MainWindow : Window
         Closing += (_, e) => { if (running) { e.Cancel = true; closeAfterSave = true; cancellation?.Cancel(); Log("正在停止并保存，完成后会自动关闭。"); } };
         Loaded += async (_, _) =>
         {
+            if (args.Contains("--update-self")) { TargetBox.Clear(); ScopeBox.SelectedIndex = 0; SpeedBox.SelectedIndex = 3; WorkersBox.SelectedIndex = 2; Start_Click(this, new()); return; }
             if (rememberedArchive != null && File.Exists(rememberedArchive)) { try { library = await ArchiveLibrary.Load(rememberedArchive); RefreshLibrary(); Log("已加载上次档案；开始后将复用已有进度，并核对所选范围的变化。"); } catch (Exception ex) { Log("上次档案未加载：" + ex.Message); } }
             if (args.Contains("--self-check"))
             {
@@ -79,16 +80,34 @@ public partial class MainWindow : Window
         var dialog = new OpenFolderDialog { Title = "选择 QQ 空间备份保存位置", Multiselect = false };
         if (dialog.ShowDialog(this) == true) FolderBox.Text = dialog.FolderName;
     }
+    private void Quick_Click(object sender, RoutedEventArgs e)
+    {
+        ScopeBox.SelectedIndex = 1; LimitBox.Text = "50"; VerifyBox.Clear();
+        RefreshCheck.IsChecked = false; SpeedBox.SelectedIndex = 3; WorkersBox.SelectedIndex = 2;
+        Start_Click(sender, e);
+    }
+    private async void Compact_Click(object sender, RoutedEventArgs e)
+    {
+        if (library == null) { MessageBox.Show(this, "请先在档案页打开主档。"); return; }
+        var folder = library.Folder;
+        if (MessageBox.Show(this, $"整理 {folder} 及直属子档的媒体？只合并字节相同的文件。文件名保留，直接编辑会同时改变其他入口。", "整理重复媒体", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        SetRunning(true); PauseButton.IsEnabled = StopButton.IsEnabled = false;
+        try { StageLabel.Text = "正在比对文件内容"; var result = await Task.Run(() => AccountStorage.Compact(folder)); Log(result); MessageBox.Show(this,result); }
+        catch (Exception ex) { MessageBox.Show(this,ex.Message); }
+        finally { SetRunning(false); StageLabel.Text = "整理结束"; if(closeAfterSave) Close(); }
+    }
     private async void Start_Click(object sender, RoutedEventArgs e)
     {
         if (running) return;
-        if (session == null) { MessageBox.Show(this, "请先点击左侧“打开扫码登录窗口”，登录并连接账号。", "先连接空间"); return; }
+        if (session == null) Login_Click(sender, e);
+        if (session == null) return;
         var target = TargetBox.Text.Trim(); if (target == "") target = session.Owner;
         if (!Regex.IsMatch(target, "^[1-9][0-9]{4,12}$")) { MessageBox.Show(this, "请输入有效的 QQ 号，或留空导出自己。"); return; }
         if (string.IsNullOrWhiteSpace(FolderBox.Text)) { MessageBox.Show(this, "请选择保存位置。"); return; }
         try
         {
-            lastFolder = Path.Combine(Path.GetFullPath(FolderBox.Text.Trim()), target);
+            var parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(FolderBox.Text.Trim()));
+            lastFolder = Path.GetFileName(parent) == target ? parent : Path.Combine(parent, target);
             string[]? postIds = null;
             if (!string.IsNullOrWhiteSpace(VerifyBox.Text))
             {
@@ -108,22 +127,22 @@ public partial class MainWindow : Window
                     ids.Add(id);
                 }
                 postIds = ids.Distinct().ToArray();
-                lastFolder = Path.Combine(lastFolder, "验证-" + J.Hash(string.Join(",", postIds))[..10]);
+
             }
             var delay = SpeedBox.SelectedIndex switch { 0 => 1800, 2 => 5000, 3 => 800, _ => 3000 };
             int limit = 0; DateTime? from = null, through = null; bool topUp = ScopeBox.SelectedIndex == 3;
             if (topUp && library != null && library.State.Target == target) lastFolder = library.Folder;
             if (ScopeBox.SelectedIndex == 1 && (!int.TryParse(LimitBox.Text, out limit) || limit < 1)) throw new InvalidDataException("请输入大于零的备份条数。");
             if (ScopeBox.SelectedIndex == 2) { from = BackupFrom.SelectedDate; through = BackupThrough.SelectedDate; if (from == null && through == null) throw new InvalidDataException("请选择至少一个日期边界。"); if (from > through) throw new InvalidDataException("开始日期不能晚于结束日期。"); }
-            if (postIds != null && ScopeBox.SelectedIndex != 0) throw new InvalidDataException("指定说说 ID 时，请将范围设为完整备份；ID 本身已限定范围。");
-            if (limit > 0 || from != null || through != null) lastFolder = Path.Combine(lastFolder, "范围-" + J.Hash(limit + "|" + from?.ToString("yyyyMMdd") + "|" + through?.ToString("yyyyMMdd"))[..10]);
+            if (postIds != null && ScopeBox.SelectedIndex != 0) throw new InvalidDataException("指定说说 ID 时，请将范围设为智能续传；ID 本身已限定范围。");
+
             var options = new ExportOptions(session.Owner, target, lastFolder, MediaCheck.IsChecked == true, LikesCheck.IsChecked == true, BoardsCheck.IsChecked == true, SharesCheck.IsChecked == true, RefreshCheck.IsChecked == true, delay, postIds, Videos: VideoCheck.IsChecked == true, Comments: CollectComments.IsChecked == true, Avatars: AvatarCheck.IsChecked == true, Emoji: EmojiCheck.IsChecked == true, From: from, Through: through, MaxPosts: limit, TopUp: topUp, DownloadWorkers: WorkersBox.SelectedIndex switch { 0 => 1, 2 => 8, _ => 4 });
             await SavePreferences(); cancellation = new(); SetRunning(true);
             using var api = new QzoneApi(session.Cookies, session.Skey, session.Token, delay, Log);
             collector = new(api, options, new Progress<ProgressInfo>(ApplyProgress));
             Log("开始采集。目录：" + lastFolder);
             await Task.Run(() => collector.Run(cancellation.Token));
-            library = await ArchiveLibrary.Load(Path.Combine(lastFolder, "archive.json")); RefreshLibrary();
+            library = new(collector.State, lastFolder); RefreshLibrary();
             Log("本轮结束。请查看核对报告，存在待核对项时可稍后再次补采。");
         }
         catch (Exception ex) { Log("无法执行：" + ex.Message); MessageBox.Show(this, ex.Message, "备份提示"); }
@@ -131,11 +150,16 @@ public partial class MainWindow : Window
     }
     private void SetRunning(bool value)
     {
-        running = value; OptionsPanel.IsEnabled = !value; StartButton.IsEnabled = !value; LoginButton.IsEnabled = !value; LogoutButton.IsEnabled = !value; PauseButton.IsEnabled = value; StopButton.IsEnabled = value; ProgressBar.IsIndeterminate = value; PauseButton.Content = "暂停";
+        QuickButton.IsEnabled = CompactButton.IsEnabled = !value; running = value; OptionsPanel.IsEnabled = !value; StartButton.IsEnabled = !value; LoginButton.IsEnabled = !value; LogoutButton.IsEnabled = !value; PauseButton.IsEnabled = value; StopButton.IsEnabled = value; ProgressBar.IsIndeterminate = value; PauseButton.Content = "暂停";
     }
     private void ApplyProgress(ProgressInfo p)
     {
-        PostsCount.Text = p.Posts.ToString(); CommentsCount.Text = p.Comments.ToString(); MediaCount.Text = p.Media.ToString(); IssuesCount.Text = p.Issues.ToString(); StageLabel.Text = p.Stage; Log(p.Message);
+        PostsCount.Text = p.Posts.ToString(); CommentsCount.Text = p.Comments.ToString(); MediaCount.Text = p.Media.ToString(); IssuesCount.Text = p.Issues.ToString(); if (p.Total > 0) {
+            ProgressBar.IsIndeterminate = false;
+            ProgressBar.Maximum = p.Total; ProgressBar.Value = p.Current;
+            StageLabel.Text = $"{p.Stage}  {p.Current} / {p.Total}";
+        } else { ProgressBar.IsIndeterminate = running && collector?.State.Status == "采集中"; StageLabel.Text = p.Stage; }
+         LocalSummary.Text = $"{p.Posts} 条说说 · {p.Comments} 条互动\n{p.Media} 个媒体引用\n待核对 {p.Issues} 项"; Log(p.Message);
     }
     private void Pause_Click(object sender, RoutedEventArgs e) { if (collector == null) return; collector.Paused = !collector.Paused; PauseButton.Content = collector.Paused ? "继续" : "暂停"; Log(collector.Paused ? "将在当前请求完成后暂停。" : "继续采集。"); }
     private void Stop_Click(object sender, RoutedEventArgs e) { cancellation?.Cancel(); StopButton.IsEnabled = false; Log("正在停止并保存已有内容…"); }
@@ -144,7 +168,7 @@ public partial class MainWindow : Window
         try
         {
             var target = TargetBox.Text.Trim(); if (target == "") target = session?.Owner ?? "";
-            var folder = lastFolder ?? Path.Combine(FolderBox.Text, target);
+            var folder = lastFolder ?? library?.Folder ?? Path.Combine(FolderBox.Text, target);
             var path = Path.Combine(folder, "index.html");
             if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             else if (Directory.Exists(FolderBox.Text)) Process.Start(new ProcessStartInfo(FolderBox.Text) { UseShellExecute = true });

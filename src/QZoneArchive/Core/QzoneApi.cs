@@ -10,6 +10,7 @@ public sealed class QzoneApi : IQzoneApi, IDisposable
     private readonly int gtk;
     private readonly string token;
     private readonly int delay;
+    private long nextRequest;
     private readonly Action<string> log;
     public QzoneApi(CookieContainer cookies, string skey, string token, int delay, Action<string> log)
     {
@@ -32,7 +33,9 @@ public sealed class QzoneApi : IQzoneApi, IDisposable
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            await Task.Delay(delay + Random.Shared.Next(100, 500), ct);
+            var wait = nextRequest - Environment.TickCount64;
+            if (wait > 0) await Task.Delay((int)wait, ct);
+            nextRequest = Environment.TickCount64 + delay;
             try
             {
                 using var response = await client.GetAsync(url, ct);
@@ -74,7 +77,8 @@ public sealed class QzoneApi : IQzoneApi, IDisposable
             Directory.CreateDirectory(folder);
             var name = J.Hash(url) + ext; var path = Path.Combine(folder, name);
             if (File.Exists(path) && new FileInfo(path).Length > 0) return "media/" + name;
-            var tmp = path + ".part";
+            var tmp = path + Guid.NewGuid().ToString("N") + ".part";
+            using var digest = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
             try
             {
                 await using (var output = File.Create(tmp))
@@ -85,11 +89,12 @@ public sealed class QzoneApi : IQzoneApi, IDisposable
                     {
                         total += read;
                         if (total > 512L * 1024 * 1024) throw new InvalidDataException("单个媒体超过 512 MB，保留链接。");
+                        digest.AppendData(buffer, 0, read);
                         await output.WriteAsync(buffer.AsMemory(0, read), ct);
                     }
                     if (total == 0) throw new InvalidDataException("媒体返回空文件。");
                 }
-                await using (var content = File.OpenRead(tmp)) name = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(content, ct)).ToLowerInvariant() + ext;
+                name = Convert.ToHexString(digest.GetHashAndReset()).ToLowerInvariant() + ext;
                 path = Path.Combine(folder, name);
                 try { File.Move(tmp, path, false); }
                 catch (IOException) when (File.Exists(path)) { File.Delete(tmp); }
